@@ -458,6 +458,40 @@ describe('接线', () => {
     }
   })
 
+  test('发送新消息后清掉上一轮预测', () => {
+    const restoreEnv = withConfig({ autoFill: false })
+    try {
+      const { api, handlers, emitted, appended, shortcuts } = fakePi()
+      nextPrompt(api)
+      const { state, ctx: c } = uiCtx()
+
+      handlers.get('message_end')!({ message: assistant('正文\nNEXT_PROMPT: 猜测内容') }, c)
+      handlers.get('agent_settled')!({ aborted: false }, c)
+      expect(suggestionText(state.widget)).toContain('猜测内容')
+
+      emitted.length = 0
+      handlers.get('input')!({ text: '新消息', source: 'interactive' }, c)
+
+      // 提示行、订阅方、会话记录三处同时作废
+      expect(suggestionText(state.widget)).toBeUndefined()
+      expect(emitted).toStrictEqual([
+        { channel: 'pi-next-prompt:guess', data: { guess: undefined } }
+      ])
+      expect(appended.at(-1)).toEqual({ customType: ENTRY_TYPE, data: null })
+
+      // 快捷键也失去可补全内容
+      shortcuts.get('shift+right')!(c)
+      expect(state.text).toBe('')
+
+      // 已经没有预测时再发一条不重复写记录
+      const written = appended.length
+      handlers.get('input')!({ text: '再一条', source: 'interactive' }, c)
+      expect(appended.length).toBe(written)
+    } finally {
+      restoreEnv()
+    }
+  })
+
   test('关掉自动填入时用提示行展示，关掉提示行时都不出现', () => {
     const restoreEnv = withConfig({ autoFill: false })
     try {

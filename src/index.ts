@@ -1,8 +1,9 @@
 /**
  * pi-next-prompt — 在 AI 本轮最终回复结束后，猜一句用户接下来可能会说的话，填进输入框。
  *
- * 五个时点各司其职：
+ * 六个时点各司其职：
  * - before_agent_start：往系统提示追加约定，让模型在最终回复末尾单独一行写出猜测
+ * - input：用户发出新消息时清掉上一轮的猜测（内存 / 提示行 / 订阅方 / 会话记录）
  * - 流式期间：显示层遮挡哨兵及其后内容，避免猜测在输出过程中被看到（只影响渲染）
  * - message_end：抠出该行并把它从消息里真正删掉（state / 落盘 / UI 同时生效）
  * - agent_settled：本轮确实收尾、编辑器为空时，把暂存的猜测写进编辑器（可用 autoFill 关掉）
@@ -254,19 +255,31 @@ export default function (pi: ExtensionAPI) {
   // 换分支不会触发 session_start，所以单独再读一次，否则拿到的还是原分支的猜测
   pi.on('session_tree', (_event, ctx) => restore(ctx))
 
-  // 1. 注入约定：告诉模型在最终回复末尾的哪一行写什么，且每轮都必须写
+  // 1. 发送新消息即清除：猜测只对发出这句话之前的编辑器有意义，一旦发出就作废。
+  // 编辑器被提交后清空，提示行比较的是「空编辑器 ≠ 猜测」，不清就会把上一句又画出来
+  pi.on('input', (_event, ctx) => {
+    if (lastGuess === undefined) return
+    lastGuess = undefined
+    // 订阅方（editor-bg 的幽灵文本）按事件更新，不发空事件它会把旧预测留在编辑器里
+    pi.events.emit('pi-next-prompt:guess', { guess: undefined })
+    // 写 null 记录：否则重载或换分支会把发送前那条读回来
+    pi.appendEntry(ENTRY_TYPE, null)
+    syncSuggestion(ctx)
+  })
+
+  // 2. 注入约定：告诉模型在最终回复末尾的哪一行写什么，且每轮都必须写
   pi.on('before_agent_start', (event) => ({
     systemPrompt: event.systemPrompt + RULE
   }))
 
-  // 2. 显示层遮挡：只在流式期间生效。transformer 是会话级常驻，
+  // 3. 显示层遮挡：只在流式期间生效。transformer 是会话级常驻，
   // 非流式时套用会把正文里提到的哨兵永久隐藏，因此必须靠 isStreaming 收口
   pi.registerMarkdownTransformer((markdown, context) => {
     if (context.messageType !== 'assistant' || !context.isStreaming) return markdown
     return hideGuess(markdown)
   })
 
-  // 3. 捕获 + 真删：改写这条消息，agent state、落盘记录、UI 都用不含哨兵行的版本
+  // 4. 捕获 + 真删：改写这条消息，agent state、落盘记录、UI 都用不含哨兵行的版本
   pi.on('message_end', (event) => {
     if (event.message.role !== 'assistant') return
     const { message, guess } = stripGuess(event.message)
@@ -274,7 +287,7 @@ export default function (pi: ExtensionAPI) {
     if (message !== event.message) return { message }
   })
 
-  // 4. 落地：只有本轮真正收尾时才写编辑器，带工具调用的中间轮不会触发
+  // 5. 落地：只有本轮真正收尾时才写编辑器，带工具调用的中间轮不会触发
   pi.on('agent_settled', (event, ctx) => {
     const guess = pendingGuess
     pendingGuess = undefined
@@ -294,7 +307,7 @@ export default function (pi: ExtensionAPI) {
     syncSuggestion(ctx)
   })
 
-  // 5. 快捷键：用最近一次猜测补全编辑器；shortcut 为 false 时不注册。
+  // 6. 快捷键：用最近一次猜测补全编辑器；shortcut 为 false 时不注册。
   // pi 的扩展快捷键是「匹配到即消费」，键名配成编辑器已用的键就会夺走该键原有功能
   if (config.shortcut)
     pi.registerShortcut(config.shortcut, {
